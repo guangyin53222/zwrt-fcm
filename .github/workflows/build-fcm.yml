@@ -1,0 +1,123 @@
+name: Build G7615 FCM Firmware
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-g7615-fcm
+  cancel-in-progress: false
+
+env:
+  SEED_CONFIG: configs/g7615-fcm.config
+  TARGET_DIR: bin/targets/zte/zx279133
+
+jobs:
+  build:
+    name: Build zte_g7615 (FCM + audit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup
+          df -h /
+
+      - name: Install host build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            aria2 autoconf automake autopoint bison build-essential bzip2 ccache clang cmake \
+            cpio curl device-tree-compiler file flex gawk gettext git gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
+            libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev lld llvm ninja-build \
+            p7zip-full patch pkgconf python3 python3-ply python3-pyelftools python3-setuptools \
+            re2c rsync squashfs-tools swig texinfo time unzip wget xxd xz-utils zlib1g-dev zstd
+          sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
+
+      - name: Restore feeds cache
+        uses: actions/cache/restore@v4
+        with:
+          path: feeds
+          key: feeds-fcm-v1
+          restore-keys: feeds-fcm-
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Restore dl source cache
+        uses: actions/cache/restore@v4
+        with:
+          path: dl
+          key: dl-fcm-v1
+          restore-keys: dl-fcm-
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-fcm-v1
+          restore-keys: ccache-fcm-
+
+      - name: Seed .config and resolve dependencies
+        run: |
+          cp "$SEED_CONFIG" .config
+          make defconfig
+          make prereq
+          echo "=== Verify FCM / audit packages resolved ==="
+          for p in fwxd kmod-fwx libfwx_common luci-theme-fanchmwrt qosd urlfilterd \
+                   luci-app-fwx-dashboard luci-app-fwx-qos luci-app-fwx-urlfilter luci-app-fwx-topology \
+                   zte-audit luci-app-zte-audit; do
+            grep -q "^CONFIG_PACKAGE_${p}=y" .config || { echo "[FAIL] $p not resolved"; exit 1; }
+          done
+          echo "[OK] All FCM/audit packages resolved."
+          echo "=== Target selection ==="
+          grep -E "^CONFIG_TARGET" .config
+
+      - name: Download package sources
+        run: make download -j"$(nproc)"
+
+      - name: Save feeds cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: feeds
+          key: feeds-fcm-v1
+
+      - name: Save dl source cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: dl
+          key: dl-fcm-v1
+
+      - name: Compile firmware
+        run: |
+          export CCACHE_DIR="$PWD/.ccache"
+          make IGNORE_ERRORS=m -j"$(nproc)" || make IGNORE_ERRORS=m -j1 V=s
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-fcm-v1
+
+      - name: List firmware output
+        run: ls -lh "$TARGET_DIR" || true
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fw-g7615-fcm
+          path: ${{ env.TARGET_DIR }}
+          retention-days: 14
