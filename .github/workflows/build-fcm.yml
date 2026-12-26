@@ -2,9 +2,14 @@ name: Build G7615 FCM Firmware
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - configs/**
+      - .github/workflows/**
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-g7615-fcm
@@ -112,12 +117,29 @@ jobs:
           path: .ccache
           key: ccache-fcm-v1
 
-      - name: List firmware output
-        run: ls -lh "$TARGET_DIR" || true
+      - name: Collect firmware artifacts
+        run: |
+          mkdir -p /tmp/fw
+          ls -lh "$TARGET_DIR" || true
+          find "$TARGET_DIR" -maxdepth 1 -type f \( -name '*g7615*' -o -name '*.itb' -o -name '*.bin' \) -exec cp -v {} /tmp/fw/ \;
+          cd /tmp/fw && sha256sum * > sha256sums.txt 2>/dev/null || true
+          ls -lh /tmp/fw
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
           name: fw-g7615-fcm
-          path: ${{ env.TARGET_DIR }}
+          path: /tmp/fw
           retention-days: 14
+
+      - name: Publish firmware to Release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="fcm-$(git rev-parse --short HEAD)"
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" /tmp/fw/* \
+            -R "$GITHUB_REPOSITORY" \
+            --title "G7615 FCM build ($TAG)" \
+            --notes "Auto build: zte_g7615 with FCM + audit layer. Verify sha256 before flashing."
