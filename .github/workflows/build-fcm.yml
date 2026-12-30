@@ -2,6 +2,15 @@ name: Build G7615 FCM Firmware
 
 on:
   workflow_dispatch:
+    inputs:
+      force_toolchain:
+        description: "Force rebuild toolchain cache (ignore existing release asset)"
+        type: boolean
+        default: false
+      publish_release:
+        description: "Publish firmware to GitHub Release"
+        type: boolean
+        default: true
   push:
     branches: [main]
     paths:
@@ -18,12 +27,21 @@ concurrency:
 env:
   SEED_CONFIG: configs/g7615-fcm.config
   TARGET_DIR: bin/targets/zte/zx279133
+  TC_RELEASE: toolchain-cache
 
+# ---------------------------------------------------------------------------
+# Job 1: build & cache the host tools + cross toolchain once.
+# The toolchain tarball lives in the `toolchain-cache` release; the firmware
+# job restores it instead of recompiling tools/toolchain on every run.
+# ---------------------------------------------------------------------------
 jobs:
-  build:
-    name: Build zte_g7615 (FCM + audit)
+  toolchain:
+    name: Build & cache toolchain (once)
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 150
+    outputs:
+      toolchain_key: ${{ steps.meta.outputs.toolchain_key }}
+      toolchain_exists: ${{ steps.check.outputs.exists }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -46,6 +64,151 @@ jobs:
             p7zip-full patch pkgconf python3 python3-ply python3-pyelftools python3-setuptools \
             re2c rsync squashfs-tools swig texinfo time unzip wget xxd xz-utils zlib1g-dev zstd
           sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
+
+      - name: Compute toolchain cache key
+        id: meta
+        run: bash scripts/compute-keys.sh "$PWD" "$SEED_CONFIG"
+
+      - name: Check cached toolchain release asset
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_REBUILD: ${{ inputs.force_toolchain || false }}
+          TOOLCHAIN_KEY: ${{ steps.meta.outputs.toolchain_key }}
+        run: |
+          set -euo pipefail
+          ASSET="toolchain-${TOOLCHAIN_KEY}.tar.zst"
+          if [ "$FORCE_REBUILD" = "true" ]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Force rebuild requested for ${ASSET}"
+            exit 0
+          fi
+          if gh release view "$TC_RELEASE" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "$ASSET"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "[OK] Toolchain cache ${ASSET} already exists — skipping build."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "[INFO] Toolchain cache ${ASSET} not found — will build."
+          fi
+
+      - name: Restore dl source cache
+        if: steps.check.outputs.exists != 'true'
+        id: dl-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: dl
+          key: dl-toolchain-${{ steps.meta.outputs.toolchain_key }}
+          restore-keys: |
+            dl-toolchain-
+            dl-
+
+      - name: Configure and download tools + toolchain sources
+        if: steps.check.outputs.exists != 'true'
+        run: |
+          cp "$SEED_CONFIG" .config
+          make defconfig
+          make prereq
+          make tools/download toolchain/download -j"$(($(nproc) * 2))"
+          SMALL_FILES="$(find dl -maxdepth 2 -type f -size -1024c ! -path "dl/go-mod-cache/*" 2>/dev/null || true)"
+          if [ -n "$SMALL_FILES" ]; then
+            echo "[WARN] Removing suspicious <1KiB files in dl/ and retrying:"
+            printf "%s\n" "$SMALL_FILES" | xargs -r ls -l
+            printf "%s\n" "$SMALL_FILES" | xargs -r rm -f
+            make tools/download toolchain/download -j"$(($(nproc) * 2))"
+          fi
+
+      - name: Compile tools + toolchain
+        if: steps.check.outputs.exists != 'true'
+        run: |
+          make tools/install -j"$((nproc + 1))" || make tools/install -j1 V=s
+          make toolchain/install -j"$((nproc + 1))" || make toolchain/install -j1 V=s
+
+      - name: Pack & upload toolchain cache to Release
+        if: steps.check.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOOLCHAIN_KEY: ${{ steps.meta.outputs.toolchain_key }}
+        run: |
+          set -euo pipefail
+          ASSET="toolchain-${TOOLCHAIN_KEY}.tar.zst"
+          TARBALL="/tmp/${ASSET}"
+          bash scripts/toolchain-cache.sh pack "$PWD" "$TARBALL"
+
+          if ! gh release view "$TC_RELEASE" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TC_RELEASE" -R "$GITHUB_REPOSITORY" \
+              --target main --prerelease \
+              --title "Prebuilt Toolchain Cache" \
+              --notes "Automated tools & toolchain cache for ZWRT zte_g7615 (Ubuntu 24.04 x86_64)."
+          fi
+          gh release upload "$TC_RELEASE" "$TARBALL" -R "$GITHUB_REPOSITORY" --clobber
+          rm -f "$TARBALL"
+
+          # Prune older toolchain assets, keep latest 3
+          mapfile -t OLD_ASSETS < <(
+            gh release view "$TC_RELEASE" -R "$GITHUB_REPOSITORY" --json assets \
+              --jq '.assets | map(select(.name | startswith("toolchain-tc-ubuntu2404-x86_64-"))) | sort_by(.updatedAt) | reverse | .[3:] | .[].name'
+          )
+          for old in "${OLD_ASSETS[@]}"; do
+            [ -n "$old" ] || continue
+            echo "Pruning outdated cache asset: $old"
+            gh release delete-asset "$TC_RELEASE" "$old" -R "$GITHUB_REPOSITORY" -y || true
+          done
+
+      - name: Save dl source cache
+        if: always() && steps.check.outputs.exists != 'true' && steps.dl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: dl
+          key: dl-toolchain-${{ steps.meta.outputs.toolchain_key }}
+
+# ---------------------------------------------------------------------------
+# Job 2: restore cached toolchain, then build kernel + packages + rootfs.
+# ---------------------------------------------------------------------------
+  firmware:
+    name: Build zte_g7615 (FCM + audit)
+    needs: toolchain
+    if: always() && needs.toolchain.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup
+          df -h /
+
+      - name: Install host build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            aria2 autoconf automake autopoint bison build-essential bzip2 ccache clang cmake \
+            cpio curl device-tree-compiler file flex gawk gettext git gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
+            libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev lld llvm ninja-build \
+            p7zip-full patch pkgconf python3 python3-ply python3-pyelftools python3-setuptools \
+            re2c rsync squashfs-tools swig texinfo time unzip wget xxd xz-utils zlib1g-dev zstd
+          sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
+
+      - name: Restore cached toolchain from Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOOLCHAIN_KEY: ${{ needs.toolchain.outputs.toolchain_key }}
+        run: |
+          set -euo pipefail
+          ASSET="toolchain-${TOOLCHAIN_KEY}.tar.zst"
+          if gh release view "$TC_RELEASE" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "$ASSET"; then
+            echo "Downloading ${ASSET} from release ${TC_RELEASE}..."
+            gh release download "$TC_RELEASE" -R "$GITHUB_REPOSITORY" -p "$ASSET" -D /tmp --clobber
+            bash scripts/toolchain-cache.sh restore "$PWD" "/tmp/${ASSET}"
+            bash scripts/toolchain-cache.sh touch "$PWD"
+            rm -f "/tmp/${ASSET}"
+          else
+            echo "[WARN] No cached toolchain (${ASSET}); toolchain will build in-tree during compile."
+          fi
 
       - name: Restore feeds cache
         uses: actions/cache/restore@v4
@@ -135,8 +298,13 @@ jobs:
       - name: Publish firmware to Release
         if: success()
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release || 'true' }}
         run: |
+          if [ "$PUBLISH_RELEASE" = "false" ]; then
+            echo "Publish disabled via input; skipping Release upload."
+            exit 0
+          fi
           TAG="fcm-$(git rev-parse --short HEAD)"
           gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
           gh release create "$TAG" /tmp/fw/* \
