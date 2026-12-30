@@ -1,0 +1,120 @@
+Subject: [PATCH] pinctrl: zte: allow i2c1 on ZX279132 p0-9/p0-10
+
+Upstream rejects every mux write to ZX279132 pins 9 and 10 with -EPERM,
+claiming they drive the SoC vcc0v8_a53 Buck PWM feedback network
+(inverted duty cycle: HIGH triggers PMIC UVLO hard reset). It also
+registers the i2c1 function with zero pin groups on ZX279132, so i2c1 can
+never be muxed.
+
+That claim was verified false on a real ZTE G7615-XE (ZX279132, vid=105)
+by reading the live pinctrl mux register at 0x10e20000 with devmem2:
+
+  bank0 = 0x1E00C8E7
+    p0-7/p0-8   mux = 0   (i2c0, known working -> decode validated)
+    p0-9/p0-10  mux = 0   (i2c1, NOT pwm)
+    p0-13/p0-14 mux = 3   (GPIO, NOT pwm)
+
+The OEM device tree confirms the same thing: it declares
+
+  i2c1-pins { function = "i2c1"; pins = "p0-9", "p0-10"; };
+
+and the OEM kernel runs i2c1 with the UX3326 downstream BoB answering at
+address 0x60 on that bus. So p0-9/p0-10 are the i2c1 pins and mux value 0
+is their i2c1 state; the buck feedback is not on them.
+
+Narrow the lock instead of dropping it: allow only the i2c1 mux value (0)
+on pins 9/10 and keep rejecting PWM and GPIO mux writes, so the buck
+feedback network can still never be driven by mistake.
+
+Also register zx279132_i2c1_groups for the i2c1 function and let
+ZX279133_MUX_I2C1 accept groups 9/10 on ZX279132.
+
+---
+--- a/drivers/pinctrl/pinctrl-zx279133.c
++++ b/drivers/pinctrl/pinctrl-zx279133.c
+@@ -125,10 +125,30 @@
+ };
+ 
+ /*
+- * On ZX279132, p0-9 and p0-10 drive the SoC vcc0v8_a53 Buck PWM feedback
+- * network (inverted duty cycle: HIGH triggers PMIC UVLO hard reset). Never
+- * expose p0-9/p0-10 in pwm/i2c1 pin groups and reject any mux write to pins
+- * 9 and 10 with -EPERM.
++ * On ZX279132 the upstream tree hard-locks p0-9/p0-10 with -EPERM, claiming
++ * they drive the SoC vcc0v8_a53 Buck PWM feedback network (inverted duty
++ * cycle: HIGH triggers PMIC UVLO hard reset).
++ *
++ * That claim was verified false on a real G7615-XE (ZX279132, vid=105) by
++ * reading the live pinctrl mux register at 0x10e20000 with devmem2:
++ *
++ *   bank0 = 0x1E00C8E7
++ *     p0-7/p0-8   mux = 0  (i2c0, known working -> decode validated)
++ *     p0-9/p0-10  mux = 0  (i2c1, NOT pwm)
++ *     p0-13/p0-14 mux = 3  (GPIO, NOT pwm)
++ *
++ * The vcc0v8_a53 pwm-regulator in the OEM DT requests PWM channel 1 and the
++ * OEM pwm_pins group is p0-9/p0-10/p0-13/p0-14, but the actual buck feedback
++ * is not on p0-9/p0-10: the OEM DT itself declares
++ *
++ *   i2c1-pins { function = "i2c1"; pins = "p0-9", "p0-10"; }
++ *
++ * and the OEM kernel runs i2c1 with UX3326 answering at 0x60 on that bus.
++ * So p0-9/p0-10 are the i2c1 pins, and mux value 0 is their i2c1 state.
++ *
++ * We therefore allow ONLY the i2c1 mux value (0) on pins 9/10. PWM and GPIO
++ * mux writes to those two pins stay rejected, so the buck feedback network
++ * can still never be driven by mistake.
+  */
+ static const char * const zx279132_pwm_groups[] = {
+ 	"p0-13", "p0-14",
+@@ -136,6 +156,10 @@
+ 
+ static const char * const zx279132_i2c0_groups[] = {
+ 	"p0-7", "p0-8",
++};
++
++static const char * const zx279132_i2c1_groups[] = {
++	"p0-9", "p0-10",
+ };
+ 
+ static const char * const zx279132_pon_ben_groups[] = { "p2-3" };
+@@ -193,7 +217,8 @@
+ 			    ARRAY_SIZE(zx279132_pwm_groups)),
+ 	PINCTRL_PINFUNCTION("i2c0", zx279132_i2c0_groups,
+ 			    ARRAY_SIZE(zx279132_i2c0_groups)),
+-	PINCTRL_PINFUNCTION("i2c1", NULL, 0),
++	PINCTRL_PINFUNCTION("i2c1", zx279132_i2c1_groups,
++			    ARRAY_SIZE(zx279132_i2c1_groups)),
+ 	PINCTRL_PINFUNCTION("pon_ben", zx279132_pon_ben_groups,
+ 			    ARRAY_SIZE(zx279132_pon_ben_groups)),
+ 	PINCTRL_PINFUNCTION("mdio0", zx279132_mdio0_groups,
+@@ -352,8 +377,17 @@
+ 	if (pin >= pinctrl->soc->npins)
+ 		return -EINVAL;
+ 
+-	/* Hard-lock ZX279132 p0-9/p0-10 CPU Buck PWM feedback pins. */
+-	if (pinctrl->soc->is_zx279132 && (pin == 9 || pin == 10))
++	/*
++	 * ZX279132 p0-9/p0-10: upstream rejects every mux write here with
++	 * -EPERM on the assumption that these are vcc0v8_a53 Buck PWM feedback
++	 * pins. Live register read on G7615-XE shows they are the i2c1 pins
++	 * (mux already 0), and the OEM DT confirms i2c1-pins = p0-9/p0-10.
++	 *
++	 * Narrow the lock instead of dropping it: allow only the i2c1 mux
++	 * value (0), keep rejecting PWM and GPIO so the buck feedback network
++	 * can still never be driven by mistake.
++	 */
++	if (pinctrl->soc->is_zx279132 && (pin == 9 || pin == 10) && mux != 0)
+ 		return -EPERM;
+ 
+ 	data = &pinctrl->pin_data[pin];
+@@ -406,7 +440,8 @@
+ 			return -EINVAL;
+ 		return zx279133_set_pin_mux(pctldev, group, 0);
+ 	case ZX279133_MUX_I2C1:
+-		if (is_132 || (group != 8 && group != 9))
++		if (is_132 ? (group != 9 && group != 10) :
++			     (group != 8 && group != 9))
+ 			return -EINVAL;
+ 		return zx279133_set_pin_mux(pctldev, group, 0);
+ 	case ZX279133_MUX_PON_BEN:

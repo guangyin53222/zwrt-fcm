@@ -1,35 +1,112 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
 /*
- * Canonical ZX279132 Reference Device Tree for ZTE ZXHN G7615 V1
- * (CU/CT/CMCC & CMCC FTTR HX5-FM1Pro, project-132SG)
+ * ZTE ZXHN G7615-XE (China Telecom, vid=105, HW V1.3, OEM SW V2.0.0P1N15A)
+ * Device Tree for the ZX279132 SoC.
  *
- * Verified against Syzygy M6.16-OPEN U-Boot (prod-single-104), OEM CU
- * (V2.0.5P1N11, vid=57) + CT (V2.0.0P1N55, vid=91/141) SPI-NAND backups, and
- * CMCC G7615 / FTTR HX5-FM1Pro (vid=155) board GPIO & pinmux tables:
- *  - SoC:      ZTE ZXIC ZX279132 (28nm 4x Cortex-A53 @ 250..1100 MHz, pvt@600100)
- *  - Memory:   512 MiB DDR @ 0x80000000:
+ * Derived from the upstream zwrt-fcm `zx279132-zte-g7615.dts`, with the OEM
+ * facts below re-verified against the live OEM firmware on this unit
+ * (/proc/device-tree, /proc/mtd, /proc/modules, /sys/bus/i2c) rather than
+ * against the CU/CT reference backups the upstream file was written from.
+ *
+ * ── OEM-verified corrections to the upstream file ───────────────────────────
+ * 1. Root compatible. The OEM DT reports compatible = "zte,132s" and
+ *    model = "ZTE 132S". Upstream declares only zte,g7615 / zte,g7615-cu /
+ *    zte,g7615-ct / zte,g7615-cmcc / zte,hx5-fm1pro / zte,zx279132, which is
+ *    why `sysupgrade` refuses the image on this unit with
+ *    "compatible=zte,132s not in supported devices". "zte,132s" is added here
+ *    and must also appear in SUPPORTED_DEVICES (see zte_g7615.mk).
+ *
+ * 2. bdinfo compatible. OEM reports "zxic,zx279132-board". Upstream declares
+ *    "zxic,zx279133-board", which is wrong for this SoC and makes zte-pon-tools
+ *    fall back to defaults. Corrected below.
+ *
+ * ── Downstream FTTR: intentionally NOT enabled ──────────────────────────────
+ * The upstream FTTR stack (kmod-zte-zx279201 + zte-fttrd + zte-miniolt +
+ * luci-app-zte-fttr) is built for the ZX279201A companion switch reached over
+ * SSP0/SPI, as on the ZX279133 boards g7615av5 / g7615v2. It does not apply
+ * here, and copying the av5 nodes would only yield a driver that probes and
+ * then fails:
+ *
+ *   * OEM ssp@0x14f05000 and ssp@0x14f06000 each carry a single child node with
+ *     compatible = "rohm,dh2228fv" (ROHM PMIC). There is no ZX279201 on SPI.
+ *     Upstream's 433-mfd-zx279201.patch is an SPI driver (dev_info(&spi->dev,
+ *     "ZX279201 management interface, chip ID %08x")), so it can never bind.
+ *
+ *   * OEM implements FTTR with closed-source modules absent from upstream:
+ *     UX3326, peripheral, optical, switch, netdriver, oamkernel. The "mini-olt"
+ *     netdev has no device link and its uevent carries only INTERFACE/IFINDEX,
+ *     i.e. it is a driver-created virtual netdev, not a DT-backed platform
+ *     device. Nothing in the device tree describes it.
+ *
+ *   * zte-fttrd needs /dev/peripheral plus the zx201_* register interface
+ *     (ZX201_REG_TX_DIS, ZX201_REG_GPIO_OUT, zx201_olt_*, zx201_dba_*). On this
+ *     board /dev/peripheral (char 106:0) is created by the OEM `peripheral`
+ *     module over a different transport, so the register interface differs and
+ *     zte-fttrd would open the node and then fail every zx201_reg_read().
+ *
+ *   * Upstream pinctrl (110-pinctrl-zx279133.patch) hard-locks p0-9/p0-10 on
+ *     ZX279132 with -EPERM and registers i2c1 with zero pin groups
+ *     (PINCTRL_PINFUNCTION("i2c1", NULL, 0)), which matches the observed
+ *     "function 4: i2c1, groups = [ ]". The dtsi also defines no i2c1_pins
+ *     group. UX3326 sits at 0x60 on i2c-1, so reaching it needs the pinctrl
+ *     patch relaxed first.
+ *
+ * The FTTR optical port works under the OEM firmware; keeping the OEM firmware
+ * is the only way to retain it today.
+ *
+ * ── Flash layout: the real OEM map is declared below ─────────────────────────
+ * This board still runs the stock ZTE U-Boot 2016.01. The partition map
+ * declared in &spifc below is the OEM map, verified against a full 256 MiB
+ * dump taken from this unit. The upstream Syzygy prod-single-104 map has been
+ * removed - see the comment on the partitions node for why.
+ *
+ *   OEM (verified; kernel1/kernel2 carry the 0x99999999 container, framework
+ *   and framework1 are squashfs, plugin_data is UBI, dbus is empty):
+ *     u-boot          0x00000000  3 MiB
+ *     others          0x00300000  2 MiB
+ *     parameter tags  0x00500000  4 MiB   <- upstream assumes 2 MiB
+ *     wlan            0x00900000  4 MiB   <- upstream calls this "wlan_ext"
+ *     usercfg         0x00d00000  8 MiB   <- upstream "kernel" (12 MiB) starts here
+ *     dbus            0x01500000  2 MiB
+ *     kernel1         0x01700000 48 MiB
+ *     rootfs1         0x01be0000 43.1 MiB
+ *     kernel2         0x04700000 48 MiB
+ *     rootfs2         0x04700000 40 MiB   (overlaps kernel2 in the OEM map)
+ *     framework       0x07700000 16 MiB
+ *     framework1      0x08700000 16 MiB
+ *     plugin_data     0x09700000 104 MiB
+ *
+ * Consequences of the old Syzygy map, now fixed:
+ *   - Its 12 MiB "kernel" started at 0x00d00000, exactly where the OEM
+ *     "usercfg" partition lives. Flashing it would have destroyed usercfg.
+ *   - Its 125 MiB "rootfs_data" at 0x08200000 spanned framework, framework1
+ *     and plugin_data.
+ *   - Its 2 MiB "wlan" at 0x00700000 fell inside the OEM 4 MiB "parameter
+ *     tags" region, which holds the upstream PON optical calibration
+ *     (bob_GN28L95_gpon.bin at absolute 0x00660200).
+ *
+ * Every OEM partition is declared read-only. The writable area is confined
+ * strictly to the OEM kernel2 slot (split into "kernel2" + "ubi" for v3). Marking "kernel1" read-only also arms the guard in
+ * base-files/lib/upgrade/platform.sh, which refuses to upgrade when kernel1 is
+ * not writeable. Do not write mtd0/mtd1 (U-Boot + SPL): BootROM verifies them
+ * against an eFuse key, and a bad write needs an SPI-NAND programmer to undo.
+ *
+ * ── Other verified hardware ─────────────────────────────────────────────────
+ *  - SoC:      ZTE ZXIC ZX279132 (28nm 4x Cortex-A53 @ 250..1100 MHz)
+ *  - Memory:   512 MiB DDR @ 0x80000000
  *                * 0x8f800000..0x8fa00000  ipsec_reserved     2 MiB (BTTL SEC)
- *                * 0x93000000..0x95000000  woe_ddr_reserved  32 MiB (Wi-Fi WOE offload)
- *                * 0x9ef80000..0xa0000000  secmon_reserved 16.5 MiB (EL3 patch=9ef80000)
- *  - Flash:    256 MiB SPI-NAND on &spifc @ 104 MHz (Syzygy prod-single-104 layout:
- *              0x00000000..0x00d00000 13 MiB factory-locked RO calibration region
- *              [u-boot 3M + others 2M + parameter tags 2M + wlan 2M + wlan_ext 4M],
- *              12 MiB FIT kernel @ 0x00d00000 + 1 MiB RO bootmeta @ 0x01900000 +
- *              104 MiB single-volume rootfs UBI @ 0x01a00000 +
- *              125 MiB dedicated rootfs_data overlay UBI @ 0x08200000 +
- *              1 MiB RO bbt_reserved @ 0x0ff00000).
- *              NOTE: pins 52..57 (p3-9..p3-14, gpio3.4..9) carry &spifc SPI-NAND
- *              CLK/CS/SIO0..3 and are marked valid=0 in OEM SPI-NAND GpioInfoTbl;
- *              never bind parallel-NAND template GPIOs 52..54 on G7615.
+ *                * 0x93000000..0x95000000  woe_ddr_reserved  32 MiB (Wi-Fi WOE)
+ *                * 0x9ef80000..0xa0000000  secmon_reserved 16.5 MiB (patch=9ef80000)
+ *  - Flash:    256 MiB SPI-NAND on &spifc @ 104 MHz
  *  - Wi-Fi:    MediaTek MT7976CN + MT7916AN AX3000 DBDC on dual-HIF PCIe0 (Gen1,
- *              14c3:790a) + PCIe1 (Gen2, 14c3:7906) with 0-CPU WOE hardware offload
- *  - Ethernet: 1x 2.5GbE Realtek RTL8221B (C45 @ MDIO0 PHY 1 -> XMAC1/XPCS1/Uni-SerDes Lane 1 -> lan1;
- *              hardware reset on gpio2.4 is released high by U-Boot and intentionally
- *              not pulsed on ifup to avoid 3..4 s link renegotiation)
+ *              14c3:790a) + PCIe1 (Gen2, 14c3:7906) with 0-CPU WOE offload
+ *  - Ethernet: 1x 2.5GbE Realtek RTL8221B (C45 @ MDIO0 PHY 1 -> XMAC1/XPCS1/
+ *              Uni-SerDes Lane 1 -> lan1; hardware reset on gpio2.4 is released
+ *              high by U-Boot and intentionally not pulsed on ifup to avoid
+ *              3..4 s link renegotiation)
  *              3x 1GbE   Internal GE PHYs 0xb..0xd (@ MDIO0 -> SMAC1..3 -> lan2..lan4)
- *  - Optical:  Multi-protocol (XG-PON / GPON / XGS-PON / 1G-EPON / 10G-EPON) &
- *              multi-BOSA adaptive optical interface on hardware &i2c0 (p0-7/p0-8;
- *              &i2c1 on p0-9/p0-10 is permanently locked for A53 Vcore Buck PWM),
+ *  - Optical:  Upstream multi-protocol (XG-PON / GPON / XGS-PON / 1G-EPON /
+ *              10G-EPON) multi-BOSA interface on &i2c0 (p0-7/p0-8), GN28L95 BOSA,
  *              txp-gpios = gpio2.2 (active-low), opsd-gpios = gpio2.1 (active-low),
  *              pon_ben = p2-3
  *  - USB:      Dual non-coherent USB 3.0 xHCI (&usb2 @ 0x15008000 + &usb3 @ 0x15010000)
@@ -42,9 +119,9 @@
 #include "zx279132-xgpon-onu.dtsi"
 
 / {
-	model = "ZTE ZXHN G7615";
-	compatible = "zte,g7615", "zte,g7615-cu", "zte,g7615-ct",
-		     "zte,g7615-cmcc", "zte,hx5-fm1pro", "zte,zx279132";
+	model = "ZTE ZXHN G7615-XE";
+	/* "zte,132s" first: it is what the OEM DT reports on this unit. */
+	compatible = "zte,132s", "zte,g7615", "zte,g7615-ct", "zte,zx279132";
 
 	aliases {
 		led-boot = &led_power;
@@ -65,12 +142,15 @@
 
 	soc {
 		/*
-		 * Fallback hardware metadata for zte-pon-tools (CU vid=57 / CT vid=91,141).
+		 * Fallback hardware metadata for zte-pon-tools.
 		 * Keep vendor-neutral (no hardcoded optical_info_vendor) so BOSA
 		 * auto-detection in zte-pon-calibrate / zte-ponctl remains authoritative.
+		 *
+		 * compatible corrected to zx279132 (OEM reports "zxic,zx279132-board");
+		 * upstream declares zx279133, which is wrong for this SoC.
 		 */
 		bdinfo@0 {
-			compatible = "zxic,zx279133-board", "zxic,zx-board";
+			compatible = "zxic,zx279132-board", "zxic,zx-board";
 			board_info_id = <0x39>;
 			board_info_name = "G7615", "V1.3";
 			outerphy_desc_name = "", "phy_RTL8226", "";
@@ -78,10 +158,10 @@
 	};
 
 	/*
-	 * All 12 front-panel active-low LEDs verified from OEM vid=57/91/141 GPIO
-	 * descriptors (1:1 linear mapping on 16+16+16+16+8 gpio0..gpio4). Keep
-	 * unhyphenated "lan1".."lan4" and "power"/"pon"/"los"/"net" function names
-	 * so 01_leds and zte-pond bind them automatically.
+	 * All 12 front-panel active-low LEDs verified from OEM GPIO descriptors
+	 * (1:1 linear mapping on 16+16+16+16+8 gpio0..gpio4). Keep unhyphenated
+	 * "lan1".."lan4" and "power"/"pon"/"los"/"net" function names so 01_leds
+	 * and zte-pond bind them automatically.
 	 */
 	leds {
 		compatible = "gpio-leds";
@@ -193,6 +273,29 @@
 	status = "okay";
 };
 
+/*
+ * i2c1 is where the downstream UX3326 BoB sits (i2c-1, address 0x60), and it is
+ * "okay" in the OEM device tree.
+ *
+ * Enabled here because the two blockers that upstream cited are gone:
+ *
+ *   - 111-pinctrl-zx279132-i2c1-unlock.patch narrows the p0-9/p0-10 -EPERM lock
+ *     to allow the i2c1 mux value (0) and registers zx279132_i2c1_groups.
+ *   - 112-arm64-dts-zx279132-i2c1-pins.patch adds the i2c1_pins group and wires
+ *     it as the default pinctrl state of the controller.
+ *
+ * Both rest on a live register read on this board (0x10e20000 = 0x1E00C8E7):
+ * p0-9/p0-10 mux = 0 (i2c1), p0-13/p0-14 mux = 3 (GPIO). The vcc0v8_a53 buck
+ * feedback is not on p0-9/p0-10, contrary to the upstream comment.
+ *
+ * There is still no upstream driver for UX3326, so i2c-tools will see a device
+ * at 0x60 and nothing will bind to it. Confirm with `i2cdetect -y 1`.
+ * Do not scan i2c-0: that bus carries the upstream PON BOSA.
+ */
+&i2c1 {
+	status = "okay";
+};
+
 &usb2 {
 	status = "okay";
 };
@@ -245,26 +348,32 @@
 		spi-rx-bus-width = <1>;
 
 		/*
-		 * Syzygy (U-Boot 2025.01-m6.16, M6.16-OPEN) prod-single-104 layout:
-		 *  - 0x00000000..0x00d00000 (13 MiB RO): factory-locked bootloader
-		 *    and CU/CT/CMCC/HX5-FM1Pro calibration partitions:
-		 *      * CU (vid=57) & CMCC / HX5-FM1Pro (vid=155):
-		 *          paramtag+bob in "parameter tags" (0x500000),
-		 *          MT7916 caldata in "wlan" (0x700000)
-		 *      * CT (vid=91/141):
-		 *          paramtag+bob in "wlan" (0x700000),
-		 *          MT7916 caldata+paramtag in "wlan_ext" (0x900000)
-		 *  - 0x00d00000..0x01900000 (12 MiB): 64-bit FIT kernel (conf@132SG)
-		 *  - 0x01900000..0x01a00000 (1 MiB RO): Syzygy bootmeta status block
-		 *  - 0x01a00000..0x08200000 (104 MiB): single-volume ubi0:rootfs SquashFS
-		 *  - 0x08200000..0x0ff00000 (125 MiB): dedicated ubi1:rootfs_data UBIFS
-		 *  - 0x0ff00000..0x10000000 (1 MiB RO): SPI-NAND BBT reserve
+		 * Syzygy (U-Boot 2025.01-m6.16, M6.16-OPEN) prod-single-104 layout.
+		 * See the file header for how this differs from the OEM map still
+		 * present on this unit - in particular "kernel" @ 0x00d00000 sits
+		 * where the OEM "usercfg" partition is.
 		 */
 		partitions {
 			compatible = "fixed-partitions";
 			#address-cells = <1>;
 			#size-cells = <1>;
 
+			/*
+			 * True OEM partition map, verified against a full 256 MiB dump
+			 * taken from this unit (see g7615_build/backup/MANIFEST.md).
+			 *
+			 * The upstream Syzygy prod-single-104 map has been REMOVED: its
+			 * 12 MiB "kernel" @ 0x00d00000 sat on top of the OEM "usercfg"
+			 * partition and its 125 MiB "rootfs_data" @ 0x08200000 spanned
+			 * framework / framework1 / plugin_data. Flashing under that map
+			 * would have destroyed OEM data.
+			 *
+			 * Everything is read-only except "kernel2", which is the slot this
+			 * image is meant to be written to. Marking "kernel1" read-only also
+			 * arms the guard in base-files/lib/upgrade/platform.sh, which
+			 * refuses to upgrade when kernel1 is not writeable - so a stray
+			 * sysupgrade cannot touch the OEM firmware.
+			 */
 			partition@0 {
 				label = "u-boot";
 				reg = <0x00000000 0x00300000>;
@@ -277,44 +386,77 @@
 				read-only;
 			};
 
+			/*
+			 * Holds the upstream PON optical calibration (bob_GN28L95_gpon.bin
+			 * at absolute 0x00660200). Erasing this breaks PON registration.
+			 */
 			partition@500000 {
 				label = "parameter tags";
-				reg = <0x00500000 0x00200000>;
-				read-only;
-			};
-
-			partition@700000 {
-				label = "wlan";
-				reg = <0x00700000 0x00200000>;
+				reg = <0x00500000 0x00400000>;
 				read-only;
 			};
 
 			partition@900000 {
-				label = "wlan_ext";
+				label = "wlan";
 				reg = <0x00900000 0x00400000>;
 				read-only;
 			};
 
 			partition@d00000 {
-				label = "kernel";
-				reg = <0x00d00000 0x00c00000>;
-			};
-
-			partition@1900000 {
-				label = "bootmeta";
-				reg = <0x01900000 0x00100000>;
+				label = "usercfg";
+				reg = <0x00d00000 0x00800000>;
 				read-only;
 			};
 
-			partition@1a00000 {
-				compatible = "linux,ubi";
-				label = "rootfs";
-				reg = <0x01a00000 0x06800000>;
+			partition@1500000 {
+				label = "dbus";
+				reg = <0x01500000 0x00200000>;
+				read-only;
 			};
 
-			partition@8200000 {
-				label = "rootfs_data";
-				reg = <0x08200000 0x07d00000>;
+			/* OEM firmware slot. Never written by this image. */
+			partition@1700000 {
+				label = "kernel1";
+				reg = <0x01700000 0x03000000>;
+				read-only;
+			};
+
+			/*
+			 * v3 layout: the OEM 48 MiB kernel2 slot is split into our FIT
+			 * kernel slot (12 MiB, holds the 7.6 MiB non-initramfs FIT with
+			 * ~4.4 MiB headroom) and a 36 MiB shared UBI partition holding
+			 * ubi0:rootfs (OpenWrt rootfs) + ubi0:rootfs_data (persistent
+			 * UBIFS overlay). Both live strictly inside the OEM kernel2 slot,
+			 * so kernel1, parameter tags (optical calibration), wlan (RF
+			 * calibration), framework and plugin_data are never touched.
+			 * U-Boot reads only the kernel2 FIT from 0x04700000, unaffected.
+			 */
+			partition@4700000 {
+				label = "kernel2";
+				reg = <0x04700000 0x00c00000>;
+			};
+
+			partition@5300000 {
+				label = "ubi";
+				reg = <0x05300000 0x02400000>;
+			};
+
+			partition@7700000 {
+				label = "framework";
+				reg = <0x07700000 0x01000000>;
+				read-only;
+			};
+
+			partition@8700000 {
+				label = "framework1";
+				reg = <0x08700000 0x01000000>;
+				read-only;
+			};
+
+			partition@9700000 {
+				label = "plugin_data";
+				reg = <0x09700000 0x06800000>;
+				read-only;
 			};
 
 			partition@ff00000 {

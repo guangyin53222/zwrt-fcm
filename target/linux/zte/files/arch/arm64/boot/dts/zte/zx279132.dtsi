@@ -297,8 +297,10 @@
 			};
 
 			/*
-			 * p0-9/p0-10 are dedicated to CPU Buck PWM feedback and
-			 * locked to -EPERM in pinctrl-zx279133.c.
+			 * PWM lives on p0-13/p0-14. p0-9/p0-10 are the i2c1 pins
+			 * (verified by reading 0x10e20000 = 0x1E00C8E7 on a real
+			 * G7615-XE: pins 9/10 mux = 0, pins 13/14 mux = 3), not
+			 * the vcc0v8_a53 buck feedback.
 			 */
 			pwm_pins: pwm-pins {
 				function = "pwm";
@@ -308,6 +310,11 @@
 			i2c0_pins: i2c0-pins {
 				function = "i2c0";
 				pins = "p0-7", "p0-8";
+			};
+
+			i2c1_pins: i2c1-pins {
+				function = "i2c1";
+				pins = "p0-9", "p0-10";
 			};
 
 			mdio0_pins: mdio0-pins {
@@ -578,9 +585,11 @@
 		};
 
 		/*
-		 * i2c1 shares p0-9/p0-10 with PWM0/PWM1 (vcc0v8_a53 CPU Buck
-		 * feedback on ZX279132); keep disabled and never mux p0-9/p0-10
-		 * away from PWM on PWM-regulated ZX279132 boards.
+		 * i2c1 is on p0-9/p0-10. Upstream keeps it disabled on the
+		 * assumption that p0-9/p0-10 are vcc0v8_a53 buck PWM feedback;
+		 * that was disproved on real hardware (see pwm_pins above).
+		 * Requires 111-pinctrl-zx279132-i2c1-unlock.patch so the
+		 * i2c1 function has a pin group and the mux write is allowed.
 		 */
 		i2c1: i2c@14f04000 {
 			compatible = "zte,zx279133-i2c";
@@ -594,6 +603,8 @@
 			assigned-clock-parents =
 				<&topcrm ZX279133_TOPCRM_CLK_LSP1_25M>;
 			clock-frequency = <100000>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&i2c1_pins>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";

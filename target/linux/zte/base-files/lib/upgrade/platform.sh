@@ -678,13 +678,18 @@ zte_ubi_reset_overlay() {
 
 zte_dual_ubi_norm_board() {
 	case "$1" in
-		zte,g7615-cu|zte,g7615-ct|zte,g7615-cmcc) echo "zte,g7615" ;;
+		zte,132s|zte,g7615-cu|zte,g7615-ct|zte,g7615-cmcc) echo "zte,g7615" ;;
 		*) echo "$1" ;;
 	esac
 }
 
 zte_dual_ubi_check_bootloader() {
 	local ub_mtd ub_dev ub_ascii
+
+	# ZXHN G7615-XE (zte,132s) must keep its stock signed U-Boot 2016.01:
+	# BootROM verifies mtd0/mtd1 against an eFuse key, so Syzygy U-Boot
+	# cannot be installed. Its bootcmd is controlled by us instead.
+	[ "$(zte_board_name)" = "zte,132s" ] && return 0
 
 	ub_mtd="$(find_mtd_index u-boot)"
 	[ -n "$ub_mtd" ] || ub_mtd="$(find_mtd_index uboot)"
@@ -768,6 +773,7 @@ zte_dual_ubi_check_image() {
 	fi
 
 	kmtd="$(find_mtd_index kernel)"
+	[ -n "$kmtd" ] || kmtd="$(find_mtd_index kernel2)"
 	rmtd="$(find_mtd_index rootfs)"
 	rdata="$(find_mtd_index rootfs_data)"
 	if [ -z "$rmtd" ] || [ -z "$rdata" ]; then
@@ -872,6 +878,7 @@ zte_dual_ubi_do_upgrade() {
 	local ktmp="/tmp/dual-ubi-kernel.bin"
 
 	kmtd="$(find_mtd_index kernel)"
+	[ -n "$kmtd" ] || kmtd="$(find_mtd_index kernel2)"
 	rmtd="$(find_mtd_index rootfs)"
 	rdata="$(find_mtd_index rootfs_data)"
 	if [ -z "$rmtd" ] || [ -z "$rdata" ]; then
@@ -1498,6 +1505,18 @@ zte_pure_ubi_check_image() {
 platform_check_image() {
 	local k1 k ubi rfs rdata
 	case "$(zte_board_name)" in
+		zte,132s)
+			# G7615-XE: OEM kernel1 is read-only; OpenWrt lives in
+			# kernel2 + ubi, both strictly inside the OEM kernel2 slot.
+			k="$(find_mtd_index kernel2)"
+			ubi="$(find_mtd_index ubi)"
+			if [ -z "$k" ] || [ -z "$ubi" ] || \
+			   ! zte_mtd_is_writeable "$k" || ! zte_mtd_is_writeable "$ubi"; then
+				v "G7615-XE v3 layout (kernel2 + ubi) missing or read-only"
+				return 1
+			fi
+			zte_dual_ubi_check_image "$1"
+			;;
 		zte,g100s-17n3)
 			# 74: broken, not even -F may flash it (would brick).
 			zte_g100_check_image "$1" || return 74
@@ -1570,6 +1589,19 @@ platform_check_image() {
 platform_do_upgrade() {
 	local k1 k ubi rfs rdata
 	case "$(zte_board_name)" in
+		zte,132s)
+			k="$(find_mtd_index kernel2)"
+			ubi="$(find_mtd_index ubi)"
+			if [ -z "$k" ] || [ -z "$ubi" ] || \
+			   ! zte_mtd_is_writeable "$k" || ! zte_mtd_is_writeable "$ubi"; then
+				v "G7615-XE v3 layout (kernel2 + ubi) missing or read-only"
+				return 1
+			fi
+			zte_dual_ubi_do_upgrade "$1" || {
+				v "G7615-XE kernel2+ubi upgrade failed"
+				return 1
+			}
+			;;
 		zte,g100s-17n3)
 			# Returns only if the flash was not touched; reboots itself
 			# on success and never reboots a half-written flash.
