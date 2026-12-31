@@ -1,4 +1,5 @@
-name: Build HX5‑FM1Pro FCM Firmware
+name: Build zte-hx5-fm1pro Firmware
+
 on:
   workflow_dispatch:
     inputs:
@@ -15,15 +16,19 @@ on:
     paths:
       - configs/**
       - .github/workflows/**
+
 permissions:
   contents: write
+
 concurrency:
-  group: build-hx5-fm1pro-fcm
+  group: build-zte-hx5-fm1pro
   cancel-in-progress: false
+
 env:
   SEED_CONFIG: configs/zte-hx5-fm1pro.config
-  TARGET_DIR: bin/targets/zte/zx279132
+  TARGET_DIR: bin/targets/zte/zx279133
   TC_RELEASE: toolchain-cache
+
 # ---------------------------------------------------------------------------
 # Job 1: build & cache the host tools + cross toolchain once.
 # The toolchain tarball lives in the `toolchain-cache` release; the firmware
@@ -40,11 +45,13 @@ jobs:
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
             /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup
           df -h /
+
       - name: Install host build dependencies
         run: |
           export DEBIAN_FRONTEND=noninteractive
@@ -57,9 +64,11 @@ jobs:
             p7zip-full patch pkgconf python3 python3-ply python3-pyelftools python3-setuptools \
             re2c rsync squashfs-tools swig texinfo time unzip wget xxd xz-utils zlib1g-dev zstd
           sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
+
       - name: Compute toolchain cache key
         id: meta
         run: bash scripts/compute-keys.sh "$PWD" "$SEED_CONFIG"
+
       - name: Check cached toolchain release asset
         id: check
         env:
@@ -81,6 +90,7 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
             echo "[INFO] Toolchain cache ${ASSET} not found — will build."
           fi
+
       - name: Restore dl source cache
         if: steps.check.outputs.exists != 'true'
         id: dl-cache
@@ -91,6 +101,7 @@ jobs:
           restore-keys: |
             dl-toolchain-
             dl-
+
       - name: Configure and download tools + toolchain sources
         if: steps.check.outputs.exists != 'true'
         run: |
@@ -105,11 +116,13 @@ jobs:
             printf "%s\n" "$SMALL_FILES" | xargs -r rm -f
             make tools/download toolchain/download -j"$(($(nproc) * 2))"
           fi
+
       - name: Compile tools + toolchain
         if: steps.check.outputs.exists != 'true'
         run: |
           make tools/install -j"$((nproc + 1))" || make tools/install -j1 V=s
           make toolchain/install -j"$((nproc + 1))" || make toolchain/install -j1 V=s
+
       - name: Pack & upload toolchain cache to Release
         if: steps.check.outputs.exists != 'true'
         env:
@@ -120,14 +133,16 @@ jobs:
           ASSET="toolchain-${TOOLCHAIN_KEY}.tar.zst"
           TARBALL="/tmp/${ASSET}"
           bash scripts/toolchain-cache.sh pack "$PWD" "$TARBALL"
+
           if ! gh release view "$TC_RELEASE" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$TC_RELEASE" -R "$GITHUB_REPOSITORY" \
               --target main --prerelease \
               --title "Prebuilt Toolchain Cache" \
-              --notes "Automated tools & toolchain cache for ZWRT zte_hx5_fm1pro (Ubuntu 24.04 x86_64)."
+              --notes "Automated tools & toolchain cache for ZWRT zte_g7615 (Ubuntu 24.04 x86_64)."
           fi
           gh release upload "$TC_RELEASE" "$TARBALL" -R "$GITHUB_REPOSITORY" --clobber
           rm -f "$TARBALL"
+
           # Prune older toolchain assets, keep latest 3
           mapfile -t OLD_ASSETS < <(
             gh release view "$TC_RELEASE" -R "$GITHUB_REPOSITORY" --json assets \
@@ -138,17 +153,19 @@ jobs:
             echo "Pruning outdated cache asset: $old"
             gh release delete-asset "$TC_RELEASE" "$old" -R "$GITHUB_REPOSITORY" -y || true
           done
+
       - name: Save dl source cache
         if: always() && steps.check.outputs.exists != 'true' && steps.dl-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: dl
           key: dl-toolchain-${{ steps.meta.outputs.toolchain_key }}
+
 # ---------------------------------------------------------------------------
 # Job 2: restore cached toolchain, then build kernel + packages + rootfs.
 # ---------------------------------------------------------------------------
   firmware:
-    name: Build zte_hx5_fm1pro (FCM + audit)
+    name: Build zte_g7615 (FCM + audit)
     needs: toolchain
     if: always() && needs.toolchain.result == 'success'
     runs-on: ubuntu-24.04
@@ -156,11 +173,13 @@ jobs:
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
             /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup
           df -h /
+
       - name: Install host build dependencies
         run: |
           export DEBIAN_FRONTEND=noninteractive
@@ -173,6 +192,7 @@ jobs:
             p7zip-full patch pkgconf python3 python3-ply python3-pyelftools python3-setuptools \
             re2c rsync squashfs-tools swig texinfo time unzip wget xxd xz-utils zlib1g-dev zstd
           sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
+
       - name: Restore cached toolchain from Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -189,28 +209,33 @@ jobs:
           else
             echo "[WARN] No cached toolchain (${ASSET}); toolchain will build in-tree during compile."
           fi
+
       - name: Restore feeds cache
         uses: actions/cache/restore@v4
         with:
           path: feeds
-          key: feeds-fcm-hx5fm1pro-v1
+          key: feeds-fcm-v1
           restore-keys: feeds-fcm-
+
       - name: Update and install feeds
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+
       - name: Restore dl source cache
         uses: actions/cache/restore@v4
         with:
           path: dl
-          key: dl-fcm-hx5fm1pro-v1
+          key: dl-fcm-v1
           restore-keys: dl-fcm-
+
       - name: Restore ccache
         uses: actions/cache/restore@v4
         with:
           path: .ccache
-          key: ccache-fcm-hx5fm1pro-v1
+          key: ccache-fcm-v1
           restore-keys: ccache-fcm-
+
       - name: Seed .config and resolve dependencies
         run: |
           cp "$SEED_CONFIG" .config
@@ -225,43 +250,51 @@ jobs:
           echo "[OK] All FCM/audit packages resolved."
           echo "=== Target selection ==="
           grep -E "^CONFIG_TARGET" .config
+
       - name: Download package sources
         run: make download -j"$(nproc)"
+
       - name: Save feeds cache
         if: always()
         uses: actions/cache/save@v4
         with:
           path: feeds
-          key: feeds-fcm-hx5fm1pro-v1
+          key: feeds-fcm-v1
+
       - name: Save dl source cache
         if: always()
         uses: actions/cache/save@v4
         with:
           path: dl
-          key: dl-fcm-hx5fm1pro-v1
+          key: dl-fcm-v1
+
       - name: Compile firmware
         run: |
           export CCACHE_DIR="$PWD/.ccache"
           make IGNORE_ERRORS=m -j"$(nproc)" || make IGNORE_ERRORS=m -j1 V=s
+
       - name: Save ccache
         if: always()
         uses: actions/cache/save@v4
         with:
           path: .ccache
-          key: ccache-fcm-hx5fm1pro-v1
+          key: ccache-fcm-v1
+
       - name: Collect firmware artifacts
         run: |
           mkdir -p /tmp/fw
           ls -lh "$TARGET_DIR" || true
-          find "$TARGET_DIR" -maxdepth 1 -type f \( -name '*hx5-fm1pro*' -o -name '*.itb' -o -name '*.bin' \) -exec cp -v {} /tmp/fw/ \;
+          find "$TARGET_DIR" -maxdepth 1 -type f \( -name '*g7615*' -o -name '*.itb' -o -name '*.bin' \) -exec cp -v {} /tmp/fw/ \;
           cd /tmp/fw && sha256sum * > sha256sums.txt 2>/dev/null || true
           ls -lh /tmp/fw
+
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
-          name: fw-hx5-fm1pro-fcm
+          name: fw-zte-hx5-fm1pro
           path: /tmp/fw
           retention-days: 14
+
       - name: Publish firmware to Release
         if: success()
         env:
@@ -272,9 +305,9 @@ jobs:
             echo "Publish disabled via input; skipping Release upload."
             exit 0
           fi
-          TAG="fcm-hx5fm1pro-$(git rev-parse --short HEAD)"
+          TAG="fcm-$(git rev-parse --short HEAD)"
           gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
           gh release create "$TAG" /tmp/fw/* \
             -R "$GITHUB_REPOSITORY" \
-            --title "HX5‑FM1Pro FCM build ($TAG)" \
-            --notes "Auto build: zte_hx5_fm1pro with FCM + audit layer. Verify sha256 before flashing."
+            --title "zte-hx5-fm1pro build ($TAG)" \
+            --notes "Auto build: zte_g7615 with FCM + audit layer. Verify sha256 before flashing."
